@@ -1,0 +1,6 @@
+{
+  "name": "Simulador de Árvore B",
+  "description": "Simulador visual e didático interativo para inserção e remoção de chaves em Árvores B / M-árias.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
