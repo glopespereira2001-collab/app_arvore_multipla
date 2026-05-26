@@ -6,6 +6,111 @@ import { GoogleGenAI, Type } from "@google/genai";
 
 dotenv.config();
 
+// Fallback local C++ parser using regex and static analysis
+function fallbackParseCpp(code: string): { order: number; operations: { type: "insert" | "delete"; value: number }[] } | null {
+  try {
+    // 1. Detect B-Tree instance variable and its order/degree (m)
+    // Matches stack: A a(4); BTree t(3); A btree(5);
+    const orderRegex = /\b(BTree|A)\s+(\w+)\s*\(\s*(\d+)\s*\)/i;
+    const orderMatch = code.match(orderRegex);
+    let order = 4; // Default order
+    let treeVar = "t"; // Default variable name
+    if (orderMatch) {
+      treeVar = orderMatch[2];
+      order = parseInt(orderMatch[3]);
+    } else {
+      // Matches pointer: BTree* t = new BTree(4); A* a = new A(4);
+      const ptrRegex = /\b(BTree|A)\s*\*\s*(\w+)\s*=\s*new\s+\1\s*\(\s*(\d+)\s*\)/i;
+      const ptrMatch = code.match(ptrRegex);
+      if (ptrMatch) {
+        treeVar = ptrMatch[2];
+        order = parseInt(ptrMatch[3]);
+      }
+    }
+
+    const operations: { type: "insert" | "delete"; value: number }[] = [];
+
+    // 2. Identify static arrays or vectors in the code
+    const arrays: { [key: string]: number[] } = {};
+    
+    // Match arrays: int d[] = {10, 20, 30}; or int d[6] = {10, 20};
+    const intArrayRegex = /\b(?:int|double|float)\s+(\w+)\s*(?:\[\s*\d*\s*\])\s*=\s*\{([^}]+)\}/g;
+    let arrayMatch;
+    while ((arrayMatch = intArrayRegex.exec(code)) !== null) {
+      const name = arrayMatch[1];
+      const values = arrayMatch[2].split(",").map(v => parseInt(v.trim())).filter(v => !isNaN(v));
+      arrays[name] = values;
+    }
+
+    // Match vectors: vector<int> d = {10, 20, 30}; or vector<int> d({10, 20});
+    const vectorRegex = /\bvector\s*<\s*int\s*>\s+(\w+)\s*(?:=\s*)?\{([^}]+)\}/g;
+    let vectorMatch;
+    while ((vectorMatch = vectorRegex.exec(code)) !== null) {
+      const name = vectorMatch[1];
+      const values = vectorMatch[2].split(",").map(v => parseInt(v.trim())).filter(v => !isNaN(v));
+      arrays[name] = values;
+    }
+
+    // 3. Process loops that perform array/vector insertions
+    // e.g. for (int i = 0; i < 6; i++) { a.i(d[i]); }
+    const loopRegex = /for\s*\(\s*int\s+(\w+)\s*=\s*0\s*;\s*\1\s*<\s*(\d+|\w+(?:\.size\(\)|\.length\(\))?)\s*;\s*(?:\1\+\+|\+\+\1)\s*\)\s*\{?([^}]+)\}?/g;
+    let loopMatch;
+    let processedLoop = false;
+    while ((loopMatch = loopRegex.exec(code)) !== null) {
+      const idxVar = loopMatch[1];
+      const limitStr = loopMatch[2];
+      const body = loopMatch[3];
+
+      // Check if body calls insert on our treeVar using an array/vector index
+      const insertCallRegex = new RegExp(`\\b${treeVar}\\.(i|insert|insertKey)\\s*\\(\\s*(\\w+)\\s*\\[\\s*${idxVar}\\s*\\]\\s*\\)`);
+      const insertCallMatch = body.match(insertCallRegex);
+      if (insertCallMatch) {
+        const arrName = insertCallMatch[2];
+        if (arrays[arrName]) {
+          let limit = arrays[arrName].length;
+          if (/^\d+$/.test(limitStr)) {
+            limit = Math.min(limit, parseInt(limitStr));
+          }
+          for (let k = 0; k < limit; k++) {
+            operations.push({ type: "insert", value: arrays[arrName][k] });
+          }
+          processedLoop = true;
+        }
+      }
+    }
+
+    // 4. Match standalone operations (skipping loop-indexed lines if already processed)
+    const lines = code.split("\n");
+    for (const line of lines) {
+      if (processedLoop && (line.includes("[") || line.includes("for"))) {
+        continue;
+      }
+
+      // Standalone insert: t.insert(10) or a.i(20)
+      const insertRegex = new RegExp(`\\b${treeVar}\\.(i|insert|insertKey)\\s*\\(\\s*(\\d+)\\s*\\)`);
+      const insertMatch = line.match(insertRegex);
+      if (insertMatch) {
+        operations.push({ type: "insert", value: parseInt(insertMatch[2]) });
+      }
+
+      // Standalone delete: t.remove(10) or a.removeKey(20) or t.del(5) or a.d(5)
+      const deleteRegex = new RegExp(`\\b${treeVar}\\.(remove|deleteKey|removeKey|del|d)\\s*\\(\\s*(\\d+)\\s*\\)`);
+      const deleteMatch = line.match(deleteRegex);
+      if (deleteMatch) {
+        operations.push({ type: "delete", value: parseInt(deleteMatch[2]) });
+      }
+    }
+
+    if (operations.length > 0) {
+      return { order, operations };
+    }
+    return null;
+  } catch (e) {
+    console.error("[Parser Fallback] Erro ao analisar localmente:", e);
+    return null;
+  }
+}
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
@@ -14,14 +119,20 @@ async function startServer() {
 
   // API Route: Translates/compiles C++ code into B-Tree operations using Gemini
   app.post("/api/parse-cpp", async (req, res) => {
+    const { code } = req.body;
     try {
-      const { code } = req.body;
       if (!code || typeof code !== "string" || code.trim() === "") {
         return res.status(400).json({ error: "Por favor, digite ou envie um código C++ válido." });
       }
 
       const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey) {
+      if (!apiKey || apiKey === "MY_GEMINI_API_KEY" || apiKey.trim() === "") {
+        // Run fallback local parser
+        const localResult = fallbackParseCpp(code);
+        if (localResult) {
+          console.log("[Compiler Fallback] Gemini API Key ausente. C++ analisado localmente com sucesso.");
+          return res.json(localResult);
+        }
         return res.status(503).json({
           error: "A chave API do Gemini (GEMINI_API_KEY) não está configurada no servidor. Por favor, adicione-a em Configurações > Segredos."
         });
@@ -92,6 +203,14 @@ Retorne um JSON de acordo com o esquema definido.`;
       res.json(parsedPayload);
     } catch (err: any) {
       console.error("Erro no processamento do compilador C++:", err);
+      // Run fallback local parser as a backup on exception
+      if (code) {
+        const localResult = fallbackParseCpp(code);
+        if (localResult) {
+          console.log("[Compiler Fallback] Recuperado após falha na API Gemini. C++ analisado localmente.");
+          return res.json(localResult);
+        }
+      }
       res.status(500).json({
         error: "Falha ao compilar e analisar o código C++. Verifique se ele contém chamadas de inserção/exclusão compreensíveis.",
         detail: err.message
